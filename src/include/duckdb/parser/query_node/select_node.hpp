@@ -21,6 +21,8 @@ namespace duckdb {
 class SelectNode : public QueryNode {
 public:
 	static constexpr const QueryNodeType TYPE = QueryNodeType::SELECT_NODE;
+	//! Alias prefix of the sort keys that an ARRAY subquery appends to its select list
+	static constexpr const char *ARRAY_SORT_KEY_PREFIX = "__array_internal_idx_";
 
 public:
 	DUCKDB_API SelectNode();

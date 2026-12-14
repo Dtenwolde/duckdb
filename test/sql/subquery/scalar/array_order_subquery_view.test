@@ -1,0 +1,39 @@
+# name: test/sql/subquery/scalar/array_order_subquery_view.test
+# description: A position in a stored ARRAY subquery is a column of the subquery, not a sort key that the ARRAY keeps
+# group: [scalar]
+
+load __TEST_DIR__/array_order_subquery_view.db
+
+statement ok
+CREATE TABLE s AS SELECT range AS a, -range AS b FROM range(1, 4);
+
+statement ok
+CREATE VIEW array_position_view AS SELECT ARRAY(SELECT * FROM s ORDER BY -a, 2) AS l;
+
+query I
+FROM array_position_view
+----
+[3, 2, 1]
+
+restart
+
+query I
+FROM array_position_view
+----
+[3, 2, 1]
+
+# the star has one column left: the position does not move on to the sort key
+statement ok
+ALTER TABLE s DROP COLUMN b;
+
+statement error
+FROM array_position_view
+----
+<REGEX>:Binder Error:.*ORDER term out of range - should be between 1 and 1.*
+
+restart
+
+statement error
+FROM array_position_view
+----
+<REGEX>:Binder Error:.*ORDER term out of range - should be between 1 and 1.*

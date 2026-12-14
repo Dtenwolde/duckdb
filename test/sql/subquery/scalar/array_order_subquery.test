@@ -114,11 +114,53 @@ SELECT ARRAY(SELECT DISTINCT ON (1) i FROM t ORDER BY -i, 1)
 ----
 [4, 3, 2, 1]
 
-# the number of columns of a star is not known when the subquery is parsed
+# a position written as #n is a column of the subquery too, not a column of its FROM clause
+query I
+SELECT ARRAY(SELECT j FROM (SELECT i, -i AS j FROM t) ORDER BY #1)
+----
+[-4, -4, -3, -2, -1]
+
+# a star can have several columns
 query I
 SELECT ARRAY(SELECT * FROM (SELECT i, -i AS j FROM t) ORDER BY i % 2, 2)
 ----
 [4, 4, 2, 3, 1]
+
+statement error
+SELECT ARRAY(SELECT * FROM (SELECT i, -i AS j FROM t) ORDER BY i % 2, 3)
+----
+<REGEX>:Binder Error:.*ORDER term out of range - should be between 1 and 2.*
+
+statement error
+SELECT ARRAY(SELECT * EXCLUDE (j) FROM (SELECT i, -i AS j FROM t) ORDER BY j, 2)
+----
+<REGEX>:Binder Error:.*ORDER term out of range - should be between 1 and 1.*
+
+statement error
+SELECT ARRAY(SELECT * EXCLUDE (j) FROM (SELECT i, -i AS j FROM t) ORDER BY j, #2)
+----
+<REGEX>:Binder Error:.*ORDER term out of range - should be between 1 and 1.*
+
+statement error
+SELECT ARRAY(SELECT DISTINCT ON (2) * EXCLUDE (j) FROM (SELECT i, -i AS j FROM t) ORDER BY j)
+----
+<REGEX>:Binder Error:.*ORDER term out of range - should be between 1 and 1.*
+
+statement error
+SELECT ARRAY(SELECT COLUMNS('i') FROM (SELECT i, -i AS j FROM t) ORDER BY j, 2)
+----
+<REGEX>:Binder Error:.*ORDER term out of range - should be between 1 and 1.*
+
+# and so can an unnested struct
+query I
+SELECT ARRAY(SELECT unnest({'a': i, 'b': -i}) FROM t ORDER BY i % 2, 2)
+----
+[4, 4, 2, 3, 1]
+
+statement error
+SELECT ARRAY(SELECT unnest({'a': i, 'b': -i}) FROM t ORDER BY i % 2, 3)
+----
+<REGEX>:Binder Error:.*ORDER term out of range - should be between 1 and 2.*
 
 statement error
 SELECT ARRAY

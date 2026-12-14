@@ -382,6 +382,7 @@ TEST_CASE("The catalog API checks the storage version of a stored LIMIT BY", "[a
 	    "CREATE VIEW probe.main.limit_by_view AS " + limit_by,
 	    "CREATE MACRO probe.main.limit_by_macro() AS (" + limit_by + " LIMIT 1)",
 	    "CREATE MACRO probe.main.limit_by_table_macro() AS TABLE " + limit_by,
+	    "CREATE MACRO probe.main.limit_by_default_macro(x := (" + limit_by + " LIMIT 1)) AS x",
 	    "CREATE TRIGGER limit_by_trigger AFTER INSERT ON probe.main.tbl FOR EACH STATEMENT INSERT INTO "
 	    "probe.main.log " +
 	        limit_by,
@@ -450,14 +451,17 @@ TEST_CASE("The catalog API checks the storage version of a stored LIMIT BY", "[a
 		auto view = con.Query("FROM probe.main.limit_by_view");
 		auto macro = con.Query("SELECT probe.main.limit_by_macro()");
 		auto table_macro = con.Query("FROM probe.main.limit_by_table_macro()");
+		auto default_macro = con.Query("SELECT probe.main.limit_by_default_macro()");
 		auto log = con.Query("SELECT count(*) FROM probe.main.log");
 		REQUIRE(view->HasError() != stored);
 		REQUIRE(macro->HasError() != stored);
 		REQUIRE(table_macro->HasError() != stored);
+		REQUIRE(default_macro->HasError() != stored);
 		if (stored) {
 			REQUIRE(CHECK_COLUMN(view, 0, {-1, 0, 1}));
 			REQUIRE(CHECK_COLUMN(macro, 0, {-1}));
 			REQUIRE(CHECK_COLUMN(table_macro, 0, {-1, 0, 1}));
+			REQUIRE(CHECK_COLUMN(default_macro, 0, {-1}));
 		}
 		// the trigger ran for the insert
 		REQUIRE(CHECK_COLUMN(log, 0, {stored ? 3 : 0}));

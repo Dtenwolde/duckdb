@@ -319,6 +319,15 @@ static unique_ptr<Expression> CreateOrderExpression(unique_ptr<Expression> expr,
 	return std::move(result);
 }
 
+//! The number of columns that a position can refer to: not the sort keys an ARRAY subquery appended to its select list
+static idx_t PositionColumnCount(const vector<Identifier> &names) {
+	auto count = names.size();
+	while (count > 0 && names[count - 1].StartsWith(SelectNode::ARRAY_SORT_KEY_PREFIX)) {
+		count--;
+	}
+	return count;
+}
+
 static unique_ptr<Expression> FinalizeBindOrderExpression(unique_ptr<Expression> expr, TableIndex table_index,
                                                           const vector<Identifier> &names,
                                                           const vector<LogicalType> &sql_types,
@@ -348,7 +357,7 @@ static unique_ptr<Expression> FinalizeBindOrderExpression(unique_ptr<Expression>
 		}
 		// a position is a column of the result: the names do not cover the columns that are only sorted or grouped on
 		ProjectionIndex column(index);
-		auto column_count = names.size();
+		auto column_count = PositionColumnCount(names);
 		if (StructType::GetChildName(constant.GetValue().type(), 0) == "projection") {
 			// an entry of the select list, the entries before it can expand to several columns
 			column = bind_state.GetFinalIndex(index);

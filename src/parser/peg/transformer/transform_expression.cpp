@@ -501,66 +501,6 @@ void PEGTransformerFactory::RemoveOrderQualificationRecursive(unique_ptr<ParsedE
 	    });
 }
 
-// whether a sort key or a DISTINCT ON / LIMIT BY target is a position other than the first column
-static bool IsPositionAfterFirstColumn(const ParsedExpression &expr) {
-	switch (expr.GetExpressionClass()) {
-	case ExpressionClass::COLLATE:
-		return IsPositionAfterFirstColumn(expr.Cast<CollateExpression>().Child());
-	case ExpressionClass::POSITIONAL_REFERENCE:
-		return expr.Cast<PositionalReferenceExpression>().Index() != 1;
-	case ExpressionClass::CONSTANT: {
-		int64_t position;
-		return expr.Cast<ConstantExpression>().GetLiteral().TryGetInt64(position) && position != 1;
-	}
-	default:
-		return false;
-	}
-}
-
-// a position in an ARRAY subquery is a column of the subquery, not a sort key that is pushed into its select list
-static void CheckArraySubqueryPositions(const SelectNode &select) {
-	auto &column = *select.select_list[0];
-	bool has_star = false;
-	ParsedExpressionIterator::VisitExpression<StarExpression>(column, [&](const StarExpression &) { has_star = true; });
-	if (has_star) {
-		// the number of columns is only known after binding
-		return;
-	}
-	if (column.GetExpressionClass() == ExpressionClass::FUNCTION) {
-		auto &function_name = column.Cast<FunctionExpression>().FunctionName();
-		if (function_name == "unnest" || function_name == "unlist") {
-			// an UNNEST of a struct expands to several columns
-			return;
-		}
-	}
-	auto check_position = [](const ParsedExpression &expr) {
-		if (IsPositionAfterFirstColumn(expr)) {
-			throw BinderException(expr, "ORDER term out of range - should be between 1 and 1");
-		}
-	};
-	for (auto &modifier : select.modifiers) {
-		switch (modifier->type) {
-		case ResultModifierType::ORDER_MODIFIER:
-			for (auto &order : modifier->Cast<OrderModifier>().orders) {
-				check_position(*order.expression);
-			}
-			break;
-		case ResultModifierType::DISTINCT_MODIFIER:
-			for (auto &target : modifier->Cast<DistinctModifier>().distinct_on_targets) {
-				check_position(*target);
-			}
-			break;
-		case ResultModifierType::LIMIT_BY_MODIFIER:
-			for (auto &target : modifier->Cast<LimitByModifier>().targets) {
-				check_position(*target);
-			}
-			break;
-		default:
-			break;
-		}
-	}
-}
-
 unique_ptr<ParsedExpression>
 PEGTransformerFactory::TransformArrayParensSelect(PEGTransformer &transformer,
                                                   unique_ptr<SelectStatement> select_statement_internal) {
@@ -579,7 +519,6 @@ PEGTransformerFactory::TransformArrayParensSelect(PEGTransformer &transformer,
 			throw BinderException(*subquery_expr, "Subquery returns %zu columns - expected 1",
 			                      sub_select->select_list.size());
 		}
-		CheckArraySubqueryPositions(*sub_select);
 		array_agg_child = make_uniq<PositionalReferenceExpression>(1ULL);
 	} else {
 		// subquery is not a SELECT but a UNION or CTE
@@ -611,9 +550,13 @@ PEGTransformerFactory::TransformArrayParensSelect(PEGTransformer &transformer,
 					idx_t positional_index = order_index < 0 ? NumericLimits<idx_t>::Maximum() : idx_t(order_index);
 					order.expression = make_uniq<PositionalReferenceExpression>(positional_index);
 				}
+			} else if (order.expression->GetExpressionClass() == ExpressionClass::POSITIONAL_REFERENCE) {
+				// already a position of the subquery
+				continue;
 			} else if (sub_select) {
 				// if we have a SELECT we can push the ORDER BY clause into the SELECT list and reference it
-				auto alias = "__array_internal_idx_" + to_string(++array_idx);
+				// the binder does not count these entries as columns that a position can refer to
+				auto alias = SelectNode::ARRAY_SORT_KEY_PREFIX + to_string(++array_idx);
 				order.expression->SetAlias(Identifier(alias));
 				sub_select->select_list.push_back(std::move(order.expression));
 				order.expression = make_uniq<ColumnRefExpression>(Identifier(alias));

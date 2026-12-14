@@ -158,3 +158,17 @@ SELECT reverse(t.s) AS s, (t.s || '') COLLATE NOCASE AS y FROM (VALUES ('Ba'), (
 aB	Ba
 ba	ab
 C	c
+
+# a collated expression that a child selects as written is the column of that child
+query TT
+SELECT reverse(s) AS s, (s || '') COLLATE NOCASE AS y FROM (VALUES ('Ba'), ('ab')) t(s) UNION ALL SELECT 'C', 'c' ORDER BY (s || '') COLLATE NOCASE
+----
+ba	ab
+aB	Ba
+C	c
+
+# also next to a LIMIT BY target that is evaluated over the result
+query TT
+SELECT reverse(s) AS s, (s || '') COLLATE NOCASE AS y FROM (VALUES ('Ba'), ('ab')) t(s) UNION ALL SELECT 'C', 'c' ORDER BY (s || '') COLLATE NOCASE LIMIT 1 BY length(s) > 5
+----
+ba	ab

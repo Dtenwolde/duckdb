@@ -17,6 +17,7 @@
 #include "duckdb/planner/expression_binder/select_bind_state.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/common/enum_util.hpp"
+#include "duckdb/common/reference_map.hpp"
 
 namespace duckdb {
 
@@ -288,29 +289,30 @@ static bool HasStar(const ParsedExpression &expr) {
 	return has_star;
 }
 
-// ORDER BY and LIMIT BY expressions over the columns of a set operation (e.g. "ORDER BY col IS NULL, col") and
-// LIMIT BY * are evaluated over the result, by binding SELECT * FROM (set operation) ORDER BY ...
-static bool SetOpModifiersNeedResult(const SetOperationNode &statement) {
-	auto needs_result = [&](const ParsedExpression &expr) {
-		// an expression that a child provides is still resolved against the select lists
-		return !OrderExpressionIsSimple(expr) && !SetOpProvidesOrderExpression(expr, statement);
-	};
-	for (auto &modifier : statement.modifiers) {
-		if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
-			for (auto &order : modifier->Cast<OrderModifier>().orders) {
-				if (needs_result(*order.expression)) {
-					return true;
-				}
-			}
-		} else if (modifier->type == ResultModifierType::LIMIT_BY_MODIFIER) {
-			for (auto &target : modifier->Cast<LimitByModifier>().targets) {
-				if (HasStar(*target) || needs_result(*target)) {
-					return true;
-				}
+// whether an ORDER BY or a LIMIT BY of a set operation is evaluated over the result, by binding
+// SELECT * FROM (set operation) ORDER BY ...
+static bool SetOpModifierNeedsResult(const ResultModifier &modifier, const SetOperationNode &statement) {
+	switch (modifier.type) {
+	case ResultModifierType::ORDER_MODIFIER:
+		for (auto &order : modifier.Cast<OrderModifier>().orders) {
+			// e.g. "ORDER BY col IS NULL"; an expression that a child provides is resolved against the select lists
+			if (!OrderExpressionIsSimple(*order.expression) &&
+			    !SetOpProvidesOrderExpression(*order.expression, statement)) {
+				return true;
 			}
 		}
+		return false;
+	case ResultModifierType::LIMIT_BY_MODIFIER:
+		for (auto &target : modifier.Cast<LimitByModifier>().targets) {
+			// * and a computed target are over the columns of the result
+			if (HasStar(*target) || !OrderExpressionIsSimple(*target)) {
+				return true;
+			}
+		}
+		return false;
+	default:
+		return false;
 	}
-	return false;
 }
 
 // whether an expression only refers to columns of the result of the set operation, by their name
@@ -326,8 +328,9 @@ static bool OnlyResultColumns(const ParsedExpression &expr, const vector<Identif
 
 // an expression that the set operation resolves to one of its columns becomes the position of that column, which
 // means the same over the result of the set operation
+// result_names_first: an expression over the names of the result is left as it is
 static void ReplaceByPosition(OrderBinder &order_binder, const vector<Identifier> &names,
-                              unique_ptr<ParsedExpression> &expr) {
+                              unique_ptr<ParsedExpression> &expr, bool result_names_first) {
 	if (HasStar(*expr)) {
 		// expands to the columns of the result
 		return;
@@ -342,14 +345,15 @@ static void ReplaceByPosition(OrderBinder &order_binder, const vector<Identifier
 	case ExpressionClass::COLLATE: {
 		// the collation applies to the position of its child
 		auto &child = expr->Cast<CollateExpression>().ChildMutable();
-		ReplaceByPosition(order_binder, names, child);
-		if (child->GetExpressionClass() == ExpressionClass::POSITIONAL_REFERENCE || OnlyResultColumns(*child, names)) {
+		ReplaceByPosition(order_binder, names, child, result_names_first);
+		if (child->GetExpressionClass() == ExpressionClass::POSITIONAL_REFERENCE ||
+		    (result_names_first && OnlyResultColumns(*child, names))) {
 			return;
 		}
 		break;
 	}
 	default:
-		if (OnlyResultColumns(*expr, names)) {
+		if (result_names_first && OnlyResultColumns(*expr, names)) {
 			// the names of the result come first, only an expression over the columns of a child is looked up
 			return;
 		}
@@ -362,8 +366,11 @@ static void ReplaceByPosition(OrderBinder &order_binder, const vector<Identifier
 }
 
 // the ORDER BY and LIMIT clauses move to a SELECT * over the result, the caller sets its FROM clause
+// needs_result: the modifiers that are evaluated over the result, the others keep the columns that the set operation
+// resolves them to
 static unique_ptr<SelectNode> MoveSetOpModifiersToResult(OrderBinder &order_binder, const vector<Identifier> &names,
-                                                         SetOperationNode &statement) {
+                                                         SetOperationNode &statement,
+                                                         const reference_set_t<const ResultModifier> &needs_result) {
 	auto outer = make_uniq<SelectNode>();
 	outer->select_list.push_back(make_uniq<StarExpression>());
 	vector<unique_ptr<ResultModifier>> inner_modifiers;
@@ -372,13 +379,14 @@ static unique_ptr<SelectNode> MoveSetOpModifiersToResult(OrderBinder &order_bind
 			inner_modifiers.push_back(std::move(modifier));
 			continue;
 		}
+		auto result_names_first = needs_result.find(*modifier) != needs_result.end();
 		if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
 			for (auto &order : modifier->Cast<OrderModifier>().orders) {
-				ReplaceByPosition(order_binder, names, order.expression);
+				ReplaceByPosition(order_binder, names, order.expression, result_names_first);
 			}
 		} else if (modifier->type == ResultModifierType::LIMIT_BY_MODIFIER) {
 			for (auto &target : modifier->Cast<LimitByModifier>().targets) {
-				ReplaceByPosition(order_binder, names, target);
+				ReplaceByPosition(order_binder, names, target, result_names_first);
 			}
 		}
 		outer->modifiers.push_back(std::move(modifier));
@@ -389,7 +397,12 @@ static unique_ptr<SelectNode> MoveSetOpModifiersToResult(OrderBinder &order_bind
 
 BoundStatement Binder::BindNode(SetOperationNode &statement) {
 	// looks at the select lists as they are written: binding the children qualifies their column names
-	auto modifiers_need_result = SetOpModifiersNeedResult(statement);
+	reference_set_t<const ResultModifier> needs_result;
+	for (auto &modifier : statement.modifiers) {
+		if (SetOpModifierNeedsResult(*modifier, statement)) {
+			needs_result.insert(*modifier);
+		}
+	}
 	BoundSetOperationNode result;
 	result.setop_type = statement.setop_type;
 	result.setop_all = statement.setop_all;
@@ -464,8 +477,8 @@ BoundStatement Binder::BindNode(SetOperationNode &statement) {
 
 		// now we perform the actual resolution of the ORDER BY/DISTINCT expressions
 		OrderBinder order_binder(binders, bind_state);
-		if (modifiers_need_result) {
-			result_select = MoveSetOpModifiersToResult(order_binder, result.names, statement);
+		if (!needs_result.empty()) {
+			result_select = MoveSetOpModifiersToResult(order_binder, result.names, statement, needs_result);
 		}
 		PrepareModifiers(order_binder, statement, result);
 	}

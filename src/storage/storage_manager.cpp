@@ -765,13 +765,18 @@ void StorageManager::CheckLimitByIsSupported(const CreateInfo &info) const {
 		break;
 	}
 	case CatalogType::MACRO_ENTRY:
-		for (auto &macro : info.Cast<CreateMacroInfo>().macros) {
-			ParsedExpressionIterator::EnumerateQueryNodes(*macro->Cast<ScalarMacroFunction>().expression, check_node);
-		}
-		break;
 	case CatalogType::TABLE_MACRO_ENTRY:
 		for (auto &macro : info.Cast<CreateMacroInfo>().macros) {
-			ParsedExpressionIterator::EnumerateQueryNodes(*macro->Cast<TableMacroFunction>().query_node, check_node);
+			for (auto &default_param : macro->default_parameters) {
+				ParsedExpressionIterator::EnumerateQueryNodes(*default_param.second, check_node);
+			}
+			if (macro->type == MacroType::SCALAR_MACRO) {
+				ParsedExpressionIterator::EnumerateQueryNodes(*macro->Cast<ScalarMacroFunction>().expression,
+				                                              check_node);
+			} else if (macro->type == MacroType::TABLE_MACRO) {
+				ParsedExpressionIterator::EnumerateQueryNodes(*macro->Cast<TableMacroFunction>().query_node,
+				                                              check_node);
+			}
 		}
 		break;
 	case CatalogType::TRIGGER_ENTRY: {
